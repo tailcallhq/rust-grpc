@@ -1,17 +1,11 @@
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Result};
-use hyper::{
-    header::{HeaderName, HeaderValue},
-    HeaderMap,
-};
-use once_cell::sync::Lazy;
-use opentelemetry::{global, trace::TraceError, trace::TracerProvider, KeyValue};
-use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::{propagation::TraceContextPropagator, runtime, Resource};
+use anyhow::Result;
+use opentelemetry::{global, trace::TracerProvider, KeyValue};
+use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithTonicConfig};
+use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
 use tonic::{metadata::MetadataMap, transport::Server as TonicServer, Response, Status};
 use tonic_tracing_opentelemetry::middleware::server;
-use tower::make::Shared;
 
 use news::news_service_server::NewsService;
 use news::news_service_server::NewsServiceServer;
@@ -131,8 +125,7 @@ impl NewsService for MyNewsService {
         if len_before == len_after {
             Err(Status::not_found("News not found"))
         } else {
-            let x = Response::new(());
-            Ok(x)
+            Ok(Response::new(()))
         }
     }
 
@@ -164,43 +157,29 @@ impl NewsService for MyNewsService {
     }
 }
 
-static RESOURCE: Lazy<Resource> = Lazy::new(|| {
-    Resource::default().merge(&Resource::new(vec![
-        KeyValue::new(
-            opentelemetry_semantic_conventions::resource::SERVICE_NAME,
-            "rust-grpc",
-        ),
-        KeyValue::new(
-            opentelemetry_semantic_conventions::resource::SERVICE_VERSION,
-            "test",
-        ),
-    ]))
-});
-
 fn init_tracer() -> Result<()> {
     global::set_text_map_propagator(TraceContextPropagator::new());
-
-    static TELEMETRY_URL: &str = "https://api.honeycomb.io:443";
-    let headers = HeaderMap::from_iter([(
-        HeaderName::from_static("x-honeycomb-team"),
-        HeaderValue::from_str(&std::env::var("HONEYCOMB_API_KEY")?)?,
-    )]);
-
-    let otlp_exporter = opentelemetry_otlp::new_exporter()
-        .tonic()
-        .with_endpoint(TELEMETRY_URL)
-        .with_metadata(MetadataMap::from_headers(headers));
-
-    let provider = opentelemetry_otlp::new_pipeline()
-        .tracing()
-        .with_exporter(otlp_exporter)
-        .with_trace_config(opentelemetry_sdk::trace::config().with_resource(RESOURCE.clone()))
-        .install_batch(runtime::Tokio)?
-        .provider()
-        .ok_or(TraceError::Other(
-            anyhow!("Failed to instantiate OTLP provider").into(),
-        ))?;
-
+    let resource = Resource::builder()
+        .with_service_name("rust-grpc")
+        .with_attribute(KeyValue::new(
+            opentelemetry_semantic_conventions::resource::SERVICE_VERSION,
+            "test",
+        ))
+        .build();
+    let mut headers = MetadataMap::new();
+    headers.insert(
+        "x-honeycomb-team",
+        std::env::var("HONEYCOMB_API_KEY")?.parse()?,
+    );
+    let exporter = SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint("https://api.honeycomb.io:443")
+        .with_metadata(headers)
+        .build()?;
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(resource)
+        .build();
     let tracer = provider.tracer("tracing");
     let trace_layer = tracing_opentelemetry::layer()
         .with_location(false)
@@ -229,26 +208,88 @@ async fn shuttle_main() -> Result<impl Service, shuttle_runtime::Error> {
 
 #[async_trait::async_trait]
 impl Service for MyNewsService {
-    async fn bind(mut self, addr: std::net::SocketAddr) -> Result<(), shuttle_runtime::Error> {
-        let service = tonic_reflection::server::Builder::configure()
+    async fn bind(self, addr: std::net::SocketAddr) -> Result<(), shuttle_runtime::Error> {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        println!("NewsService server listening on {addr}");
+        self.serve(listener).await?;
+        Ok(())
+    }
+}
+
+impl MyNewsService {
+    async fn serve(self, listener: tokio::net::TcpListener) -> Result<()> {
+        let reflection = tonic_reflection::server::Builder::configure()
             .register_encoded_file_descriptor_set(news::FILE_DESCRIPTOR_SET)
-            .build()
-            .unwrap();
-
-        println!("NewsService server listening on {}", addr);
-
-        let tonic_service = TonicServer::builder()
+            .build_v1alpha()?;
+        TonicServer::builder()
             .layer(server::OtelGrpcLayer::default())
             .add_service(NewsServiceServer::new(self))
-            .add_service(service)
-            .into_service();
-        let make_svc = Shared::new(tonic_service);
+            .add_service(reflection)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await?;
+        Ok(())
+    }
+}
 
-        let server = hyper::Server::bind(&addr).serve(make_svc);
-        server
-            .await
-            .map_err(|e| shuttle_runtime::Error::Custom(anyhow::anyhow!(e)))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use news::news_service_client::NewsServiceClient;
+    use std::time::Duration;
+    use tonic_reflection::pb::v1alpha::{
+        server_reflection_client::ServerReflectionClient,
+        server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
+        ServerReflectionRequest,
+    };
 
+    #[tokio::test]
+    async fn news_and_reflection_over_http2() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(MyNewsService::new().serve(listener));
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)?
+            .timeout(Duration::from_secs(5))
+            .connect()
+            .await?;
+        let mut client = NewsServiceClient::new(channel.clone());
+        assert_eq!(client.get_all_news(()).await?.into_inner().news.len(), 5);
+        let mut item = client
+            .add_news(News {
+                title: "A".into(),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let id = NewsId { id: item.id };
+        assert_eq!(client.get_news(id).await?.into_inner().title, "A");
+        item.title = "B".into();
+        client.edit_news(item).await?;
+        let batch = client
+            .get_multiple_news(MultipleNewsId { ids: vec![id] })
+            .await?
+            .into_inner();
+        assert_eq!(batch.news[0].title, "B");
+        client.delete_news(id).await?;
+        assert_eq!(
+            client.get_news(id).await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+
+        let query = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(MessageRequest::ListServices(String::new())),
+        };
+        let mut reflection = ServerReflectionClient::new(channel);
+        let mut replies = reflection
+            .server_reflection_info(tokio_stream::iter([query]))
+            .await?
+            .into_inner();
+        let reply = replies.message().await?.expect("reflection response");
+        let Some(MessageResponse::ListServicesResponse(list)) = reply.message_response else {
+            panic!("unexpected reflection response")
+        };
+        assert!(list.service.iter().any(|s| s.name == "news.NewsService"));
+        server.abort();
         Ok(())
     }
 }
