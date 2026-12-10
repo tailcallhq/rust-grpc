@@ -19,6 +19,9 @@ use news::{MultipleNewsId, News, NewsId, NewsList};
 use shuttle_runtime::Service;
 use tracing_subscriber::layer::SubscriberExt;
 
+// tonic 0.11's generated code returns Result<_, tonic::Status>; Status is ~176 bytes,
+// which trips clippy::result_large_err on current nightlies (pre-existing on main).
+#[allow(clippy::result_large_err)]
 pub mod news {
     tonic::include_proto!("news"); // The package name specified in your .proto
     pub(crate) const FILE_DESCRIPTOR_SET: &[u8] =
