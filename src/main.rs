@@ -1,23 +1,21 @@
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Result};
-use hyper::{
-    header::{HeaderName, HeaderValue},
-    HeaderMap,
+use anyhow::Result;
+use opentelemetry::{global, trace::TracerProvider, KeyValue};
+use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithTonicConfig};
+use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
+use tonic::{
+    metadata::MetadataMap,
+    transport::{server::TcpIncoming, ClientTlsConfig, Server as TonicServer},
+    Response, Status,
 };
-use once_cell::sync::Lazy;
-use opentelemetry::{global, trace::TraceError, trace::TracerProvider, KeyValue};
-use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::{propagation::TraceContextPropagator, runtime, Resource};
-use tonic::{metadata::MetadataMap, transport::Server as TonicServer, Response, Status};
 use tonic_tracing_opentelemetry::middleware::server;
-use tower::make::Shared;
 
 use news::news_service_server::NewsService;
 use news::news_service_server::NewsServiceServer;
 use news::{MultipleNewsId, News, NewsId, NewsList};
 use shuttle_runtime::Service;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{layer::SubscriberExt, EnvFilter};
 
 pub mod news {
     tonic::include_proto!("news"); // The package name specified in your .proto
@@ -164,91 +162,85 @@ impl NewsService for MyNewsService {
     }
 }
 
-static RESOURCE: Lazy<Resource> = Lazy::new(|| {
-    Resource::default().merge(&Resource::new(vec![
-        KeyValue::new(
-            opentelemetry_semantic_conventions::resource::SERVICE_NAME,
-            "rust-grpc",
-        ),
-        KeyValue::new(
-            opentelemetry_semantic_conventions::resource::SERVICE_VERSION,
-            "test",
-        ),
-    ]))
-});
-
 fn init_tracer() -> Result<()> {
-    global::set_text_map_propagator(TraceContextPropagator::new());
+    let provider = if let Ok(key) = std::env::var("HONEYCOMB_API_KEY") {
+        let mut metadata = MetadataMap::new();
+        metadata.insert("x-honeycomb-team", key.parse()?);
+        let exporter = SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint("https://api.honeycomb.io:443")
+            .with_tls_config(ClientTlsConfig::new().with_native_roots())
+            .with_metadata(metadata)
+            .build()?;
+        let resource = Resource::builder()
+            .with_service_name("rust-grpc")
+            .with_attribute(KeyValue::new(
+                opentelemetry_semantic_conventions::resource::SERVICE_VERSION,
+                "test",
+            ))
+            .build();
+        Some(
+            SdkTracerProvider::builder()
+                .with_resource(resource)
+                .with_batch_exporter(exporter)
+                .build(),
+        )
+    } else {
+        None
+    };
 
-    static TELEMETRY_URL: &str = "https://api.honeycomb.io:443";
-    let headers = HeaderMap::from_iter([(
-        HeaderName::from_static("x-honeycomb-team"),
-        HeaderValue::from_str(&std::env::var("HONEYCOMB_API_KEY")?)?,
-    )]);
-
-    let otlp_exporter = opentelemetry_otlp::new_exporter()
-        .tonic()
-        .with_endpoint(TELEMETRY_URL)
-        .with_metadata(MetadataMap::from_headers(headers));
-
-    let provider = opentelemetry_otlp::new_pipeline()
-        .tracing()
-        .with_exporter(otlp_exporter)
-        .with_trace_config(opentelemetry_sdk::trace::config().with_resource(RESOURCE.clone()))
-        .install_batch(runtime::Tokio)?
-        .provider()
-        .ok_or(TraceError::Other(
-            anyhow!("Failed to instantiate OTLP provider").into(),
-        ))?;
-
-    let tracer = provider.tracer("tracing");
-    let trace_layer = tracing_opentelemetry::layer()
-        .with_location(false)
-        .with_threads(false)
-        .with_tracer(tracer);
-
-    let subscriber = tracing_subscriber::registry().with(trace_layer);
-
+    let trace_layer = provider.as_ref().map(|provider| {
+        tracing_opentelemetry::layer()
+            .with_location(false)
+            .with_threads(false)
+            .with_tracer(provider.tracer("tracing"))
+    });
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,rust_grpc=debug")),
+        )
+        .with(tracing_subscriber::fmt::layer().without_time())
+        .with(trace_layer);
     tracing::subscriber::set_global_default(subscriber)?;
-
-    global::set_tracer_provider(provider);
-
+    if let Some(provider) = provider {
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        global::set_tracer_provider(provider);
+    }
     Ok(())
 }
 
 #[shuttle_runtime::main]
 async fn shuttle_main() -> Result<impl Service, shuttle_runtime::Error> {
-    if std::env::var("HONEYCOMB_API_KEY").is_ok() {
-        init_tracer()?;
+    init_tracer()?;
+    Ok(MyNewsService::new())
+}
+
+impl MyNewsService {
+    async fn serve(self, incoming: TcpIncoming) -> Result<()> {
+        let reflection = || {
+            tonic_reflection::server::Builder::configure()
+                .register_encoded_file_descriptor_set(news::FILE_DESCRIPTOR_SET)
+        };
+        println!("NewsService server listening on {}", incoming.local_addr()?);
+        TonicServer::builder()
+            .layer(server::OtelGrpcLayer::default())
+            .add_service(NewsServiceServer::new(self))
+            .add_service(reflection().build_v1()?)
+            .add_service(reflection().build_v1alpha()?)
+            .serve_with_incoming(incoming)
+            .await?;
+        Ok(())
     }
-
-    let news_service = MyNewsService::new();
-
-    Ok(news_service)
 }
 
 #[async_trait::async_trait]
 impl Service for MyNewsService {
-    async fn bind(mut self, addr: std::net::SocketAddr) -> Result<(), shuttle_runtime::Error> {
-        let service = tonic_reflection::server::Builder::configure()
-            .register_encoded_file_descriptor_set(news::FILE_DESCRIPTOR_SET)
-            .build()
-            .unwrap();
-
-        println!("NewsService server listening on {}", addr);
-
-        let tonic_service = TonicServer::builder()
-            .layer(server::OtelGrpcLayer::default())
-            .add_service(NewsServiceServer::new(self))
-            .add_service(service)
-            .into_service();
-        let make_svc = Shared::new(tonic_service);
-
-        let server = hyper::Server::bind(&addr).serve(make_svc);
-        server
-            .await
-            .map_err(|e| shuttle_runtime::Error::Custom(anyhow::anyhow!(e)))?;
-
+    async fn bind(self, addr: std::net::SocketAddr) -> Result<(), shuttle_runtime::Error> {
+        self.serve(TcpIncoming::bind(addr)?).await?;
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
